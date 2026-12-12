@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""lease — one 1Password approval per project per day, instead of one per command.
+
+    lease run [--no-masking] [--env-file=.env.tpl] -- <command…>   like `op run`
+    lease inject -i <file>                                        like `op inject -i`
+    lease read [--no-newline] <op://address>                      like `op read`
+    lease open  [--env-file=.env.tpl]     open (or confirm) the lease without running anything
+    lease status                          open leases: file, opened, expires (never values)
+    lease close [<env-file> | --all]      end a lease now
+
+The first `lease run` for an env file finds no lease, so it opens one: `op run` resolves that
+file's op:// addresses ONCE (the usual 1Password prompt) and hands the values to a small helper
+that keeps them IN MEMORY ONLY and answers later requests for 24 hours, with no prompt. Nothing
+is ever written to disk. The helper runs under launchd (`launchctl submit`), so it outlives the
+shell that started it (AI coding agents and some terminals reap their background children); it quits at expiry,
+on `lease close`, or when the Mac restarts.
+
+A lease is keyed on the env file's path AND contents: one project per lease, and editing the
+.env.tpl starts a fresh one. Requests come over a Unix socket in ~/Library/Caches/lease (0700), so
+only your user can ask. `lease run` hides every value the command prints, as `op run` does
+(`--no-masking` passes output straight through, for psql). Anything `lease` can't handle falls
+back to plain `op` with the same arguments, so a script that calls `lease` never gets worse
+than it was. Scripts shared with people who don't have it can call `lease` if present, else `op`.
+
+`lease read` serves one address: from any open lease that holds it, else from the SHARED list
+(~/.config/cred-lease/shared.env.tpl, same NAME=op://… format, for tools that aren't a project:
+AWS profiles, DNS keys), which opens its own 24-hour lease. An address on neither falls back to
+`op read` and prompts as usual: leave anything powerful off the shared list.
+"""
+import fcntl, hashlib, json, os, re, signal, socket, subprocess, sys, threading, time
+
+TTL = 24 * 3600
+SHARED = os.path.join(os.path.expanduser("~"), ".config", "cred-lease", "shared.env.tpl")
+ME = os.path.abspath(__file__)
+DIR = os.path.join(os.path.expanduser("~"), "Library", "Caches", "lease")   # fixed: env -i must find it too
+ADDR = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(op://\S.*?)\s*$")
+MASK = b"<concealed by lease>"
+
+
+def fallback(argv):
+    os.execvp("op", ["op", *argv])
+
+
+def lease_key(env_file):
+    path = os.path.realpath(env_file)
+    body = open(path, "rb").read()
+    return path, hashlib.sha256(path.encode() + b"\0" + body).hexdigest()[:16]
+
+
+def names_in(env_file):
+    return list(addrs_in(env_file))
+
+
+def addrs_in(env_file):
+    return {m.group(1): m.group(2) for line in open(env_file) if (m := ADDR.match(line))}
+
+
+def ask(sock_path, msg, timeout=5):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    s.sendall(json.dumps(msg).encode() + b"\n")
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf or b"{}")
+
+
+def get_env(env_file):
+    """Values for env_file from a live lease, opening one if needed. None = use plain op."""
+    path, key = lease_key(env_file)
+    sock = os.path.join(DIR, key + ".sock")
+    try:
+        return ask(sock, {"op": "get"})["env"]
+    except (OSError, KeyError, ValueError):
+        pass
+    names = names_in(path)
+    if not names:
+        return None
+    os.makedirs(DIR, mode=0o700, exist_ok=True)
+    os.chmod(DIR, 0o700)
+    # Two commands starting at once (a dev launcher's two servers) must share ONE prompt and ONE helper:
+    # the second waits here, then finds the lease the first one opened.
+    lock = open(os.path.join(DIR, key + ".lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        return ask(sock, {"op": "get"})["env"]
+    except (OSError, KeyError, ValueError):
+        pass
+    try:
+        os.unlink(sock)                       # a dead helper's socket would fool the wait below
+    except FileNotFoundError:
+        pass
+    label = f"lease.{key}"
+    subprocess.run(["launchctl", "remove", label], capture_output=True)
+    expires = int(time.time()) + TTL
+    meta = {"env_file": path, "opened": int(time.time()), "expires": expires, "names": names,
+            "addrs": addrs_in(path)}
+    r = subprocess.run(["launchctl", "submit", "-l", label, "--", sys.executable, ME, "_serve",
+                        sock, str(expires), label, json.dumps(meta)], capture_output=True)
+    if r.returncode:
+        return None
+    for _ in range(50):                      # the helper binds its socket within a moment
+        if os.path.exists(sock):
+            break
+        time.sleep(0.1)
+    # The one 1Password prompt: op resolves the file and hands the values to the helper.
+    r = subprocess.run(["op", "run", f"--env-file={path}", "--no-masking", "--",
+                        sys.executable, ME, "_load", sock, *names])
+    if r.returncode:
+        subprocess.run(["launchctl", "remove", label], capture_output=True)
+        sys.exit(r.returncode)
+    proj = os.path.dirname(path)
+    while proj != "/" and not os.path.exists(os.path.join(proj, ".git")):
+        proj = os.path.dirname(proj)
+    print(f"lease: opened for {os.path.basename(proj if proj != '/' else os.path.dirname(path))} "
+          f"until {time.strftime('%a %H:%M', time.localtime(expires))}", file=sys.stderr)
+    return ask(sock, {"op": "get"})["env"]
+
+
+def pump(src, dst, secrets):
+    for line in iter(src.readline, b""):
+        for s in secrets:
+            line = line.replace(s, MASK)
+        dst.write(line)
+        dst.flush()
+
+
+def cmd_run(argv):
+    env_file, masking, rest = ".env.tpl", True, list(argv)
+    while rest and rest[0] != "--":
+        a = rest.pop(0)
+        if a == "--no-masking":
+            masking = False
+        elif a.startswith("--env-file="):
+            env_file = a.split("=", 1)[1]
+        elif a == "--env-file" and rest:
+            env_file = rest.pop(0)
+        else:
+            fallback(["run", *argv])
+    if not rest or rest[0] != "--" or len(rest) < 2 or not os.path.exists(env_file):
+        fallback(["run", *argv])
+    command = rest[1:]
+    values = get_env(env_file)
+    if values is None:
+        fallback(["run", *argv])
+    env = {**os.environ, **values}
+    if not masking:
+        os.execvpe(command[0], command, env)
+    # Output is masked line by line, so a multi-line value (a .p8 key) is masked line by line too.
+    pieces = {v for v in values.values() if v}
+    pieces |= {ln.strip() for v in values.values() for ln in v.splitlines() if len(ln.strip()) >= 8}
+    secrets = sorted({p.encode() for p in pieces}, key=len, reverse=True)
+    p = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _f: p.send_signal(n))
+    ts = [threading.Thread(target=pump, args=(p.stdout, sys.stdout.buffer, secrets)),
+          threading.Thread(target=pump, args=(p.stderr, sys.stderr.buffer, secrets))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    sys.exit(p.wait())
+
+
+def cmd_inject(argv):
+    if len(argv) != 2 or argv[0] != "-i" or not os.path.exists(argv[1]):
+        fallback(["inject", *argv])
+    values = get_env(argv[1])
+    if values is None:
+        fallback(["inject", *argv])
+    for line in open(argv[1]):
+        m = ADDR.match(line)
+        sys.stdout.write(f"{m.group(1)}={values[m.group(1)]}\n" if m else line)
+
+
+def cmd_read(argv):
+    newline, rest = True, list(argv)
+    if rest[:1] == ["--no-newline"] or rest[:1] == ["-n"]:
+        newline = False
+        rest = rest[1:]
+    if len(rest) != 1 or not rest[0].startswith("op://"):
+        fallback(["read", *argv])
+    addr, value = rest[0], None
+    for f, m in leases():
+        name = next((n for n, a in m.get("addrs", {}).items() if a == addr), None)
+        if name:
+            try:
+                value = ask(os.path.join(DIR, f), {"op": "get"})["env"].get(name)
+            except (OSError, KeyError, ValueError):
+                value = None
+            if value is not None:
+                break
+    if value is None and os.path.exists(SHARED):
+        name = next((n for n, a in addrs_in(SHARED).items() if a == addr), None)
+        if name:
+            value = (get_env(SHARED) or {}).get(name)
+    if value is None:
+        fallback(["read", *argv])
+    sys.stdout.write(value + ("\n" if newline else ""))
+
+
+def leases():
+    out = []
+    if os.path.isdir(DIR):
+        for f in sorted(os.listdir(DIR)):
+            if f.endswith(".sock"):
+                try:
+                    out.append((f, ask(os.path.join(DIR, f), {"op": "meta"})["meta"]))
+                except (OSError, KeyError, ValueError):
+                    pass
+    return out
+
+
+def cmd_status(_argv):
+    ls = leases()
+    if not ls:
+        print("no open leases")
+    for _f, m in ls:
+        left = (m["expires"] - time.time()) / 3600
+        print(f"{m['env_file']}\n   opened {time.strftime('%a %H:%M', time.localtime(m['opened']))}"
+              f" · expires in {left:.1f} h · {len(m['names'])} secrets: {', '.join(m['names'])}")
+
+
+def cmd_close(argv):
+    targets = [f for f, m in leases()
+               if argv == ["--all"] or (argv and os.path.realpath(argv[0]) == m["env_file"])
+               or (not argv and m["env_file"] == os.path.realpath(".env.tpl"))]
+    for f in targets:
+        ask(os.path.join(DIR, f), {"op": "close"})
+    print(f"closed {len(targets)} lease(s)")
+
+
+def cmd_open(argv):
+    env_file = argv[0].split("=", 1)[1] if argv and argv[0].startswith("--env-file=") else \
+        (argv[1] if argv[:1] == ["--env-file"] else ".env.tpl")
+    if get_env(env_file) is None:
+        sys.exit("lease: could not open a lease for " + env_file)
+    cmd_status([])
+
+
+def serve(sock_path, expires, label, meta_json):
+    """The helper. Holds the values in this process's memory and nowhere else."""
+    meta, env = json.loads(meta_json), None
+    try:
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass
+    old = os.umask(0o177)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    os.umask(old)
+    srv.listen(8)
+    srv.settimeout(30)
+    try:
+        while time.time() < expires:
+            if env is None and time.time() > meta["opened"] + 300:
+                break                         # never loaded (prompt declined): don't linger
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            with conn:
+                conn.settimeout(5)
+                try:
+                    msg = json.loads(conn.makefile("rb").readline())
+                except (OSError, ValueError):
+                    continue
+                op = msg.get("op")
+                if op == "load" and env is None:
+                    env = msg["env"]
+                    reply = {"ok": True}
+                elif op == "get" and env is not None:
+                    reply = {"env": env}
+                elif op == "meta":
+                    reply = {"meta": meta}
+                elif op == "close":
+                    conn.sendall(b'{"ok": true}\n')
+                    break
+                else:
+                    reply = {"error": "not loaded"}
+                conn.sendall(json.dumps(reply).encode() + b"\n")
+    finally:
+        env = None
+        try:
+            os.unlink(sock_path)
+        except FileNotFoundError:
+            pass
+        subprocess.run(["launchctl", "remove", label], capture_output=True)
+
+
+def load(sock_path, names):
+    """Runs inside `op run`: passes the resolved values to the helper, prints nothing."""
+    env = {n: os.environ[n] for n in names if n in os.environ}
+    reply = ask(sock_path, {"op": "load", "env": env})
+    sys.exit(0 if reply.get("ok") else 1)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    cmd, args = sys.argv[1], sys.argv[2:]
+    if cmd == "_serve":
+        serve(args[0], float(args[1]), args[2], args[3])
+    elif cmd == "_load":
+        load(args[0], args[1:])
+    else:
+        {"run": cmd_run, "inject": cmd_inject, "read": cmd_read, "open": cmd_open,
+         "status": cmd_status, "close": cmd_close}.get(cmd, lambda a: fallback([cmd, *a]))(args)
